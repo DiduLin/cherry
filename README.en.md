@@ -448,7 +448,7 @@ p.Timer().AddFixedHour(5, 0, 0, func() { /* daily at 05:00:00 */ })
 p.Timer().AddFixedMinute(0, 0, func() { /* every hour at :00 */ })
 ```
 
-Timer callbacks run on the owning Actor's goroutine and can access the Actor's internal state directly; the returned `ITimerHandle` supports `Start/Stop/SetNext`.
+Timer callbacks and the `SetNext` delay callback both run on the owning Actor's goroutine and can access the Actor's internal state directly; the returned `ITimerHandle` supports `Start/Stop/SetNext`.
 
 **Message routing hooks**
 

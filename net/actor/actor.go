@@ -199,12 +199,12 @@ func (p *Actor) processEvent() {
 }
 
 func (p *Actor) processTimer() {
-	timerID := p.timer.Pop()
-	if timerID < 1 {
+	ev, ok := p.timer.Pop()
+	if !ok {
 		return
 	}
 
-	p.timer.invoke(timerID)
+	p.timer.invoke(ev)
 }
 
 func (p *Actor) findChildActor(m *cfacade.Message) (*Actor, bool) {

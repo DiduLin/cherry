@@ -44,13 +44,15 @@ type (
 		RemoveAll()                                                    // remove all timers
 	}
 
+	// ITimerHandle methods are not goroutine-safe and must be called from the
+	// owning Actor's goroutine. SetNext's callback is executed on that goroutine too.
 	ITimerHandle interface {
 		ID() uint64                      // unique timer id
 		Start()                          // start or restart the timer
 		Stop()                           // stop the timer (immediate: no new callback starts after it returns)
 		IsOnce() bool                    // one-shot vs recurring
 		IsRunning() bool                 // whether the timer is currently active
-		SetNext(fn func() time.Duration) // set/replace the next-delay callback (recurring: per fire, one-shot: single fire); returns <=0 stops
+		SetNext(fn func() time.Duration) // set/replace the next-delay callback, executed on the actor goroutine after each callback (recurring) or at Start (one-shot); returns <=0 stops
 	}
 
 	ITimerSchedule interface {

@@ -448,7 +448,7 @@ p.Timer().AddFixedHour(5, 0, 0, func() { /* 每天 05:00:00 */ })
 p.Timer().AddFixedMinute(0, 0, func() { /* 每小时 00:00 */ })
 ```
 
-定时器回调在所属 Actor 的 goroutine 上执行，可直接访问 Actor 内部状态；返回的 `ITimerHandle` 支持 `Start/Stop/SetNext`。
+定时器回调与 `SetNext` 的延迟计算闭包均在所属 Actor 的 goroutine 上执行，可直接访问 Actor 内部状态；返回的 `ITimerHandle` 支持 `Start/Stop/SetNext`。
 
 **消息路由钩子**
 
