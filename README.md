@@ -46,7 +46,7 @@ go get github.com/cherry-game/cherry
 | 前端接入 | 连接器 + 协议解析器 + Session + 每连接 Agent Actor；支持 Pomelo 与 Simple 协议 |
 | 消息序列化 | 默认 Protobuf，支持 JSON，可自定义 `ISerializer` |
 | 日志与错误码 | 基于 zap 的结构化日志与文件切割；分层状态码与结构化错误类型 |
-| 工具库 | 21 个 `extend/*` 工具包：时间轮、Snowflake、压缩、加密、集合、限流等 |
+| 工具库 | 22 个 `extend/*` 工具包：时间轮、调度策略、Snowflake、压缩、加密、集合、限流等 |
 | 组件库 | data-config、etcd、gin、gorm、mongo、cron、gops 等独立仓库组件 |
 
 ---
@@ -655,11 +655,11 @@ if ccode.IsFail(errCode) {
 
 ### Extend 工具库
 
-框架内置 21 个工具包：
+框架内置 22 个工具包：
 
 | 分类 | 包 |
 |------|-----|
-| **时间** | `time_wheel`（分层时间轮）、`time`（时间辅助、时间偏移/旅行） |
+| **时间** | `time_wheel`（分层时间轮）、`schedule`（调度策略，计算下次执行时间）、`time`（时间辅助、时间偏移/旅行） |
 | **ID 生成** | `snowflake`（分布式唯一 ID）、`nuid` |
 | **数据处理** | `compress`（deflate/inflate）、`crypto`（MD5、CRC32、Base64）、`gob`、`json` |
 | **集合** | `map`、`slice`、`queue`、`string` |
@@ -675,7 +675,8 @@ p.Timer().Add(time.Second, func() { /* ... */ })
 tw := ctimeWheel.NewTimeWheel(time.Millisecond * 10)
 tw.Start()
 defer tw.Stop()
-tw.AddTimer(time.Second, func() { /* ... */ }, false) // false=周期执行，true=单次
+tw.AddInterval(1, time.Second, func() { /* ... */ }) // 周期执行（id 唯一）
+tw.AddOnce(2, time.Second, func() { /* ... */ })     // 单次执行
 
 // Snowflake 分布式唯一 ID
 node, err := csnowflake.NewNode(1)

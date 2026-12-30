@@ -19,13 +19,32 @@ func TestAddOnce_Fires(t *testing.T) {
 	defer tw.Stop()
 
 	var fired atomic.Int32
-	tw.AddTimer(50*time.Millisecond, func() {
+	tw.AddOnce(1, 50*time.Millisecond, func() {
 		fired.Store(1)
-	}, true)
+	})
 
 	time.Sleep(200 * time.Millisecond)
 	if fired.Load() != 1 {
 		t.Fatal("AddOnce did not fire")
+	}
+}
+
+// A panicking dispatch callback must not kill the driver goroutine, and the
+// remaining timers must keep firing.
+func TestDispatchPanicDoesNotKillWheel(t *testing.T) {
+	tw := newTestWheel(10 * time.Millisecond)
+	defer tw.Stop()
+
+	var fired atomic.Int32
+	tw.AddOnce(1, 20*time.Millisecond, func() { panic("boom") })
+	tw.AddOnce(2, 60*time.Millisecond, func() { fired.Store(1) })
+
+	time.Sleep(200 * time.Millisecond)
+	if fired.Load() != 1 {
+		t.Fatal("wheel died after dispatch panic")
+	}
+	if got := tw.ActiveCount(); got != 0 {
+		t.Fatalf("ActiveCount = %d after dispatch, want 0", got)
 	}
 }
 
@@ -34,9 +53,9 @@ func TestAddOnce_FiresOnce(t *testing.T) {
 	defer tw.Stop()
 
 	var count atomic.Int32
-	tw.AddTimer(50*time.Millisecond, func() {
+	tw.AddOnce(1, 50*time.Millisecond, func() {
 		count.Add(1)
-	}, true)
+	})
 
 	time.Sleep(300 * time.Millisecond)
 	if c := count.Load(); c != 1 {
@@ -44,30 +63,30 @@ func TestAddOnce_FiresOnce(t *testing.T) {
 	}
 }
 
-func TestAdd_Repeats(t *testing.T) {
+func TestAddInterval_Repeats(t *testing.T) {
 	tw := newTestWheel(10 * time.Millisecond)
 	defer tw.Stop()
 
 	var count atomic.Int32
-	tw.AddTimer(30*time.Millisecond, func() {
+	tw.AddInterval(1, 30*time.Millisecond, func() {
 		count.Add(1)
-	}, false)
+	})
 
 	time.Sleep(250 * time.Millisecond)
 	c := count.Load()
 	if c < 5 || c > 10 {
-		t.Fatalf("Add fired %d times, expected 6~9", c)
+		t.Fatalf("AddInterval fired %d times, expected 5~10", c)
 	}
 }
 
-func TestAdd_SubTickInterval(t *testing.T) {
+func TestAddInterval_SubTickInterval(t *testing.T) {
 	tw := newTestWheel(10 * time.Millisecond)
 	defer tw.Stop()
 
 	var count atomic.Int32
-	tw.AddTimer(3*time.Millisecond, func() {
+	tw.AddInterval(1, 3*time.Millisecond, func() {
 		count.Add(1)
-	}, false)
+	})
 
 	time.Sleep(100 * time.Millisecond)
 	if c := count.Load(); c < 3 {
@@ -75,41 +94,43 @@ func TestAdd_SubTickInterval(t *testing.T) {
 	}
 }
 
-func TestTimerStop_PreventsFire(t *testing.T) {
+func TestRemove_PreventsFire(t *testing.T) {
 	tw := newTestWheel(10 * time.Millisecond)
 	defer tw.Stop()
 
 	var fired atomic.Int32
-	timer := tw.AddTimer(200*time.Millisecond, func() {
+	tw.AddOnce(1, 200*time.Millisecond, func() {
 		fired.Store(1)
-	}, true)
-
-	timer.Stop()
+	})
+	tw.Remove(1)
 
 	time.Sleep(400 * time.Millisecond)
 	if fired.Load() == 1 {
-		t.Fatal("timer fired after Stop")
+		t.Fatal("timer fired after Remove")
+	}
+	if got := tw.ActiveCount(); got != 0 {
+		t.Fatalf("ActiveCount = %d after Remove, want 0", got)
 	}
 }
 
-func TestTimerStopAndStart(t *testing.T) {
+func TestRemoveAndReAdd(t *testing.T) {
 	tw := newTestWheel(10 * time.Millisecond)
 	defer tw.Stop()
 
 	var count atomic.Int32
-	timer := tw.AddTimer(30*time.Millisecond, func() {
+	tw.AddInterval(1, 30*time.Millisecond, func() {
 		count.Add(1)
-	}, false)
+	})
 
 	time.Sleep(120 * time.Millisecond)
-	timer.Stop()
+	tw.Remove(1)
 
 	// The removeCmd reclaim is asynchronous: wait until the driver drains it
 	// before asserting, so the node is fully detached.
 	deadline := time.Now().Add(time.Second)
 	for tw.ActiveCount() != 0 {
 		if time.Now().After(deadline) {
-			t.Fatalf("ActiveCount = %d after Stop, want 0", tw.ActiveCount())
+			t.Fatalf("ActiveCount = %d after Remove, want 0", tw.ActiveCount())
 		}
 		time.Sleep(time.Millisecond)
 	}
@@ -117,88 +138,63 @@ func TestTimerStopAndStart(t *testing.T) {
 	before := count.Load()
 	time.Sleep(200 * time.Millisecond)
 	if count.Load() != before {
-		t.Fatal("timer fired after Stop")
+		t.Fatal("timer fired after Remove")
 	}
 
-	timer.Start()
-	time.Sleep(120 * time.Millisecond)
+	tw.AddInterval(1, 30*time.Millisecond, func() {
+		count.Add(1)
+	})
+	time.Sleep(150 * time.Millisecond)
 	if count.Load() <= before {
-		t.Fatal("timer did not fire after restart")
+		t.Fatal("timer did not fire after re-add")
 	}
 }
 
-func TestTimerStart_WhileRunning(t *testing.T) {
+func TestReAddSameID_ReplacesOld(t *testing.T) {
 	tw := newTestWheel(10 * time.Millisecond)
 	defer tw.Stop()
 
-	timer := tw.AddTimer(20*time.Millisecond, func() {}, false)
-
+	var first, second atomic.Int32
+	tw.AddInterval(1, 20*time.Millisecond, func() { first.Add(1) })
 	time.Sleep(60 * time.Millisecond)
-	// Start while already running: the old node must be removed before the new one
-	// is enqueued, leaving exactly one active node.
-	timer.Start()
+
+	// Re-adding with the same id must replace the old node: only one active node
+	// remains and only the new callback fires.
+	tw.AddOnce(1, 50*time.Millisecond, func() { second.Add(1) })
 
 	deadline := time.Now().Add(time.Second)
-	for tw.ActiveCount() != 1 {
+	for second.Load() != 1 {
 		if time.Now().After(deadline) {
-			t.Fatalf("ActiveCount = %d after Start-while-running, want 1", tw.ActiveCount())
+			t.Fatalf("new callback fired %d times, want 1", second.Load())
 		}
 		time.Sleep(time.Millisecond)
 	}
+
+	beforeFirst := first.Load()
+	time.Sleep(150 * time.Millisecond)
+	if first.Load() != beforeFirst {
+		t.Fatal("old callback still firing after same-id re-add")
+	}
+	if got := tw.ActiveCount(); got != 0 {
+		t.Fatalf("ActiveCount = %d after one-shot fired, want 0", got)
+	}
 }
 
-func TestTimerStop_AfterFired(t *testing.T) {
+func TestRemove_AfterFired(t *testing.T) {
 	tw := newTestWheel(10 * time.Millisecond)
 	defer tw.Stop()
 
 	var fired atomic.Int32
-	timer := tw.AddTimer(20*time.Millisecond, func() {
+	tw.AddOnce(1, 20*time.Millisecond, func() {
 		fired.Store(1)
-	}, true)
+	})
 
 	time.Sleep(150 * time.Millisecond)
 	if fired.Load() != 1 {
 		t.Fatal("timer did not fire in time")
 	}
 
-	timer.Stop() // must not panic; the node is already gone from the wheel
-}
-
-func TestAddSchedule_EverySchedule(t *testing.T) {
-	tw := newTestWheel(10 * time.Millisecond)
-	defer tw.Stop()
-
-	var count atomic.Int32
-	tw.AddScheduleTimer(&EverySchedule{Interval: 30 * time.Millisecond}, func() {
-		count.Add(1)
-	})
-
-	time.Sleep(250 * time.Millisecond)
-	if c := count.Load(); c < 5 {
-		t.Fatalf("AddSchedule (Every) fired %d times, expected >=5", c)
-	}
-}
-
-func TestAddSchedule_FixedDate(t *testing.T) {
-	tw := newTestWheel(100 * time.Millisecond)
-	defer tw.Stop()
-
-	now := time.Now()
-	min, sec := now.Minute(), now.Second()+1
-	if sec >= 60 {
-		min++
-		sec = 0
-	}
-
-	var fired atomic.Int32
-	tw.AddScheduleTimer(&FixedDateSchedule{Hour: -1, Minute: min, Second: sec}, func() {
-		fired.Store(1)
-	})
-
-	time.Sleep(3 * time.Second)
-	if fired.Load() != 1 {
-		t.Fatal("FixedDateSchedule did not fire")
-	}
+	tw.Remove(1) // must not panic; the node is already gone from the wheel
 }
 
 func TestCascade_NearWrap(t *testing.T) {
@@ -206,9 +202,9 @@ func TestCascade_NearWrap(t *testing.T) {
 	defer tw.Stop()
 
 	var fired atomic.Int32
-	tw.AddTimer(300*time.Millisecond, func() {
+	tw.AddOnce(1, 300*time.Millisecond, func() {
 		fired.Store(1)
-	}, true)
+	})
 
 	time.Sleep(600 * time.Millisecond)
 	if fired.Load() != 1 {
@@ -216,104 +212,91 @@ func TestCascade_NearWrap(t *testing.T) {
 	}
 }
 
-func TestCascade_MultiLevel(t *testing.T) {
-	tw := newTestWheel(time.Millisecond)
-	defer tw.Stop()
-
-	var fired atomic.Int32
-	tw.AddTimer(20*time.Second, func() {
-		fired.Store(1)
-	}, true)
-
-	time.Sleep(25 * time.Second)
-	if fired.Load() != 1 {
-		t.Fatal("very long timer did not fire (multi-level cascade failed)")
-	}
-}
-
-// TestCascade_ResetCancelledNode verifies a cancelled node (running=false) is
-// reset by cascade instead of re-enqueued. Regression: cascade used to key on
-// cb != nil, but Stop clears running, not cb, so cancelled nodes lingered until
-// their slot was swept.
-func TestCascade_ResetCancelledNode(t *testing.T) {
-	tw := NewTimeWheel(10 * time.Millisecond)
+func TestEnqueue_Levels(t *testing.T) {
+	tw := NewTimeWheel(time.Millisecond)
+	tw.current = 0
 
 	node := &timerNode{id: 1}
-	node.expire = 1 << 14
-	node.cb = func() {}
-	node.running.Store(false) // Stop semantics: running=false, cb still set
-
-	tw.t[1][1] = node
-	tw.cascade(1, 1<<14) // idx = (1<<14 >> 14) & 0x3F = 1 → cascades t[1][1]
-
-	if node.cb != nil {
-		t.Fatal("cancelled node was re-enqueued instead of reset")
+	node.expire = 100 // near
+	tw.enqueue(node)
+	if node.level != -1 || node.index != 100 {
+		t.Fatalf("near node level=%d index=%d, want -1/100", node.level, node.index)
 	}
-	if node.interval != 0 || node.schedule != nil {
-		t.Fatal("cancelled node not fully reset")
+
+	node = &timerNode{id: 2}
+	node.expire = 1 << 10 // t[0]
+	tw.enqueue(node)
+	if node.level != 0 || node.index != int32((1<<10>>8)&LEVEL_MASK) {
+		t.Fatalf("t[0] node level=%d index=%d", node.level, node.index)
+	}
+
+	node = &timerNode{id: 3}
+	node.expire = 1 << 16 // t[1]
+	tw.enqueue(node)
+	if node.level != 1 || node.index != int32((1<<16>>14)&LEVEL_MASK) {
+		t.Fatalf("t[1] node level=%d index=%d", node.level, node.index)
+	}
+
+	node = &timerNode{id: 4}
+	node.expire = 1 << 22 // t[2]
+	tw.enqueue(node)
+	if node.level != 2 || node.index != int32((1<<22>>20)&LEVEL_MASK) {
+		t.Fatalf("t[2] node level=%d index=%d", node.level, node.index)
+	}
+
+	node = &timerNode{id: 5}
+	node.expire = 1 << 28 // t[3]
+	tw.enqueue(node)
+	if node.level != 3 || node.index != int32((1<<28>>26)&LEVEL_MASK) {
+		t.Fatalf("t[3] node level=%d index=%d", node.level, node.index)
 	}
 }
 
-// TestReset_ClearsLinks verifies reset clears the linked-list pointers, so a
-// finished node held by a Timer handle cannot keep sibling nodes reachable via
-// its residual next/prev (which would pin them in memory until the handle is
-// released).
+// TestReset_ClearsLinks verifies reset clears the linked-list pointers so a
+// finished node cannot keep sibling nodes reachable via its residual next/prev.
 func TestReset_ClearsLinks(t *testing.T) {
 	tw := NewTimeWheel(10 * time.Millisecond)
 
-	a := &timerNode{id: 1}
+	a := &timerNode{id: 1, cb: func() {}}
 	b := &timerNode{id: 2}
 	a.next = b
 	b.prev = a
 
 	tw.reset(a)
 
-	if a.next != nil || a.prev != nil {
-		t.Fatal("reset should clear linked-list pointers")
+	if a.next != nil || a.prev != nil || a.cb != nil {
+		t.Fatal("reset should clear linked-list pointers and callback")
 	}
 }
 
-func TestConcurrentAddStop(t *testing.T) {
+func TestConcurrentAddRemove(t *testing.T) {
 	tw := newTestWheel(10 * time.Millisecond)
 	defer tw.Stop()
 
 	var wg sync.WaitGroup
 	n := 100
 
-	for range n {
+	for i := range n {
 		wg.Add(1)
-		go func() {
+		go func(id uint64) {
 			defer wg.Done()
-			tw.AddTimer(100*time.Millisecond, func() {}, true)
-		}()
+			tw.AddOnce(id, 100*time.Millisecond, func() {})
+			tw.Remove(id)
+		}(uint64(i + 1))
 	}
 
 	wg.Wait()
-	time.Sleep(200 * time.Millisecond)
-}
-
-func TestAddOnce_Dispatch(t *testing.T) {
-	tw := newTestWheel(10 * time.Millisecond)
-	defer tw.Stop()
-
-	var fired atomic.Int32
-	tw.AddTimer(50*time.Millisecond, func() {
-		fired.Store(1)
-	}, true)
-
-	time.Sleep(200 * time.Millisecond)
-	if fired.Load() != 1 {
-		t.Fatal("AddOnce did not fire via dispatch")
-	}
+	time.Sleep(50 * time.Millisecond)
 }
 
 func TestAfterStop_NoMoreFires(t *testing.T) {
-	tw := newTestWheel(10 * time.Millisecond)
+	tw := NewTimeWheel(10 * time.Millisecond)
+	tw.Start()
 
 	var count atomic.Int32
-	tw.AddTimer(30*time.Millisecond, func() {
+	tw.AddInterval(1, 30*time.Millisecond, func() {
 		count.Add(1)
-	}, false)
+	})
 
 	time.Sleep(100 * time.Millisecond)
 	tw.Stop()
@@ -353,9 +336,12 @@ func TestStop_Closed_NoRestart(t *testing.T) {
 	tw.Start()
 
 	var fired atomic.Int32
-	tw.AddTimer(50*time.Millisecond, func() {
-		fired.Store(1)
-	}, true)
+	if tw.AddOnce(1, 50*time.Millisecond, func() { fired.Store(1) }) {
+		t.Fatal("AddOnce returned true on closed wheel")
+	}
+	if tw.AddInterval(2, 50*time.Millisecond, func() { fired.Store(1) }) {
+		t.Fatal("AddInterval returned true on closed wheel")
+	}
 
 	time.Sleep(200 * time.Millisecond)
 	if fired.Load() != 0 {
@@ -367,15 +353,15 @@ func TestStop_Closed_NoRestart(t *testing.T) {
 }
 
 func TestNewTimeWheel_TickFallback(t *testing.T) {
-	// tick < 1ms falls back to DefaultTick (10ms) instead of failing.
+	// tick < 1ms falls back to DefaultTick (10ms) without failing.
 	tw := NewTimeWheel(500 * time.Microsecond)
 	tw.Start()
 	defer tw.Stop()
 
 	var fired atomic.Int32
-	tw.AddTimer(50*time.Millisecond, func() {
+	tw.AddOnce(1, 50*time.Millisecond, func() {
 		fired.Store(1)
-	}, true)
+	})
 
 	time.Sleep(200 * time.Millisecond)
 	if fired.Load() != 1 {
@@ -383,201 +369,60 @@ func TestNewTimeWheel_TickFallback(t *testing.T) {
 	}
 }
 
-// ---- Timer.Clear ----
-
-func TestTimerClear_PreventsFire(t *testing.T) {
+func TestAdd_InvalidParams(t *testing.T) {
 	tw := newTestWheel(10 * time.Millisecond)
 	defer tw.Stop()
 
-	var fired atomic.Int32
-	timer := tw.AddTimer(50*time.Millisecond, func() {
-		fired.Store(1)
-	}, true)
-
-	timer.Clear()
-
-	time.Sleep(200 * time.Millisecond)
-	if fired.Load() == 1 {
-		t.Fatal("timer fired after Clear")
+	if tw.AddOnce(1, 20*time.Millisecond, nil) {
+		t.Fatal("AddOnce accepted nil callback")
 	}
-}
-
-func TestTimerClear_Idempotent(t *testing.T) {
-	tw := newTestWheel(10 * time.Millisecond)
-	defer tw.Stop()
-
-	timer := tw.AddTimer(50*time.Millisecond, func() {}, true)
-	timer.Clear()
-	timer.Clear() // must not panic
-}
-
-// ---- Timer.Stop repeat ----
-
-func TestTimerStop_AlreadyStopped(t *testing.T) {
-	tw := newTestWheel(10 * time.Millisecond)
-	defer tw.Stop()
-
-	timer := tw.AddTimer(200*time.Millisecond, func() {}, true)
-
-	timer.Stop()
-	timer.Stop() // must not panic (no-op after the first Stop)
-}
-
-// ---- AddOnce Stop then Start becomes recurring ----
-
-func TestAddOnce_StopStart(t *testing.T) {
-	tw := newTestWheel(10 * time.Millisecond)
-	defer tw.Stop()
-
-	var count atomic.Int32
-	timer := tw.AddTimer(100*time.Millisecond, func() {
-		count.Add(1)
-	}, true)
-
-	// cancel before it fires
-	time.Sleep(50 * time.Millisecond)
-	timer.Stop()
-
-	// Start keeps the original one-shot type
-	timer.Start()
-
-	time.Sleep(300 * time.Millisecond)
-	if c := count.Load(); c != 1 {
-		t.Fatalf("AddOnce + Stop + Start should fire once (one-shot kept), got %d", c)
+	if tw.AddInterval(1, 20*time.Millisecond, nil) {
+		t.Fatal("AddInterval accepted nil callback")
+	}
+	if tw.AddInterval(1, 0, func() {}) {
+		t.Fatal("AddInterval accepted non-positive interval")
 	}
 }
 
 // ---- submit after Stop ----
 
-func TestStop_RemoveCmdAfterStop(t *testing.T) {
-	tw := newTestWheel(10 * time.Millisecond)
-
-	timer := tw.AddTimer(time.Hour, func() {}, true)
-	tw.Stop()
-
-	timer.Stop() // must not panic after TimeWheel is stopped
-}
-
-// ---- AddSchedule boundary ----
-
-type nilSchedule struct{}
-
-func (s *nilSchedule) Next(prev time.Time) time.Time {
-	return time.Time{}
-}
-
-func TestAddSchedule_NilNext(t *testing.T) {
-	tw := newTestWheel(10 * time.Millisecond)
-	defer tw.Stop()
-
-	timer := tw.AddScheduleTimer(&nilSchedule{}, func() {})
-	if timer != nil {
-		t.Fatal("AddSchedule should return nil when Next returns zero time")
-	}
-}
-
-func TestAddSchedule_StopNoFire(t *testing.T) {
+func TestRemove_AfterStop(t *testing.T) {
 	tw := NewTimeWheel(10 * time.Millisecond)
-	tw.Start()
 
-	var count atomic.Int32
-	tw.AddScheduleTimer(&EverySchedule{Interval: 30 * time.Millisecond}, func() {
-		count.Add(1)
-	})
-
-	time.Sleep(100 * time.Millisecond)
+	tw.AddOnce(1, time.Hour, func() {})
 	tw.Stop()
 
-	before := count.Load()
-	time.Sleep(200 * time.Millisecond)
-	if count.Load() != before {
-		t.Fatalf("AddSchedule fired after Stop: before=%d, after=%d", before, count.Load())
-	}
+	tw.Remove(1) // must not panic or block after TimeWheel is stopped
 }
 
-// ---- concurrent Stop + Start ----
+// ---- concurrent Stop + add/remove ----
 
-func TestConcurrentStopStart(t *testing.T) {
-	tw := newTestWheel(10 * time.Millisecond)
+func TestConcurrentStopAndAdd(t *testing.T) {
+	tw := NewTimeWheelWithHint(10*time.Millisecond, 1<<10)
+	tw.Start()
 	defer tw.Stop()
 
 	var wg sync.WaitGroup
-	var count atomic.Int32
-	n := 50
-
-	for range n {
+	for w := range 16 {
 		wg.Add(1)
-		go func() {
+		go func(base uint64) {
 			defer wg.Done()
-			timer := tw.AddTimer(50*time.Millisecond, func() {
-				count.Add(1)
-			}, true)
-			timer.Stop()
-			timer.Start()
-			time.Sleep(100 * time.Millisecond)
-			timer.Stop()
-		}()
+			for i := range 1000 {
+				id := base*1000 + uint64(i) + 1
+				tw.AddInterval(id, time.Millisecond, func() {})
+				tw.Remove(id)
+			}
+		}(uint64(w))
 	}
-
 	wg.Wait()
-}
 
-// TestTimerStopStart_NodeIdentity verifies that after Stop→Start, a same-id
-// different-node is not wrongly deleted by dispatchList and the restart works.
-func TestTimerStopStart_NodeIdentity(t *testing.T) {
-	tw := newTestWheel(10 * time.Millisecond)
-	defer tw.Stop()
-
-	timer := tw.AddTimer(20*time.Millisecond, func() {}, false)
-
-	time.Sleep(30 * time.Millisecond)
-	timer.Stop()
-
-	timer.Start()
-
-	time.Sleep(60 * time.Millisecond)
-	if got := tw.ActiveCount(); got != 1 {
-		t.Fatalf("ActiveCount = %d after restart, want 1", got)
-	}
-
-	timer.Stop()
-	deadline := time.Now().Add(time.Second)
+	// The removeCmd reclaim is asynchronous: wait until the driver drains all removeCmds.
+	deadline := time.Now().Add(2 * time.Second)
 	for tw.ActiveCount() != 0 {
 		if time.Now().After(deadline) {
-			t.Fatalf("ActiveCount = %d after second Stop, want 0", tw.ActiveCount())
+			t.Fatalf("ActiveCount = %d after concurrent Add/Remove, want 0", tw.ActiveCount())
 		}
 		time.Sleep(time.Millisecond)
-	}
-}
-
-func BenchmarkAddOnce(b *testing.B) {
-	tw := newTestWheel(10 * time.Millisecond)
-	defer tw.Stop()
-
-	b.ResetTimer()
-	for b.Loop() {
-		tw.AddTimer(time.Second, func() {}, true)
-	}
-}
-
-func BenchmarkAdd(b *testing.B) {
-	tw := newTestWheel(10 * time.Millisecond)
-	defer tw.Stop()
-
-	b.ResetTimer()
-	for b.Loop() {
-		tw.AddTimer(time.Second, func() {}, false)
-	}
-}
-
-func BenchmarkTimerStop(b *testing.B) {
-	tw := newTestWheel(10 * time.Millisecond)
-	defer tw.Stop()
-
-	b.ResetTimer()
-	for b.Loop() {
-		timer := tw.AddTimer(time.Hour, func() {}, true)
-		timer.Stop()
 	}
 }
 
@@ -603,7 +448,7 @@ func TestMillionTimers(t *testing.T) {
 	for i := range n {
 		// scatter delays over 2s ~ 5s so all timers stay active while injecting
 		d := 2*time.Second + time.Duration(i%3000)*time.Millisecond
-		tw.AddTimer(d, func() { fired.Add(1) }, true)
+		tw.AddOnce(uint64(i+1), d, func() { fired.Add(1) })
 	}
 	t.Logf("inject %d timers in %v", n, time.Since(start))
 
@@ -635,417 +480,6 @@ func TestMillionTimers(t *testing.T) {
 	}
 }
 
-// AddSchedule with a sub-tick interval must fire every tick, not degrade to
-// once per near-wheel rotation (regression for the missing expire > current
-// guard on the schedule reschedule path).
-func TestAddSchedule_SubTickInterval(t *testing.T) {
-	tw := newTestWheel(10 * time.Millisecond)
-	defer tw.Stop()
-
-	var count atomic.Int32
-	tw.AddScheduleTimer(&EverySchedule{Interval: 3 * time.Millisecond}, func() {
-		count.Add(1)
-	})
-
-	time.Sleep(100 * time.Millisecond)
-	if c := count.Load(); c < 3 {
-		t.Fatalf("sub-tick schedule fired %d times, expected >=3", c)
-	}
-}
-
-// Clear releases the callback; a subsequent Start must not launch a timer
-// with a nil callback (regression: nil callback fired, panic swallowed).
-func TestTimerClear_ThenStart(t *testing.T) {
-	tw := newTestWheel(10 * time.Millisecond)
-	defer tw.Stop()
-
-	var count atomic.Int32
-	timer := tw.AddTimer(20*time.Millisecond, func() {
-		count.Add(1)
-	}, false)
-	timer.Clear()
-	timer.Start() // callback was released; must not start a timer
-
-	time.Sleep(80 * time.Millisecond)
-	if count.Load() != 0 {
-		t.Fatalf("timer fired after Clear+Start, count=%d", count.Load())
-	}
-	if got := tw.ActiveCount(); got != 0 {
-		t.Fatalf("ActiveCount = %d after Clear+Start, want 0", got)
-	}
-}
-
-// A one-shot timer that reuses a pool node previously owned by a recurring
-// timer must fire exactly once (regression: stale interval leaked into reuse
-// and turned the one-shot into a periodic timer).
-func TestAddOnce_AfterRecurringPoolReuse(t *testing.T) {
-	tw := newTestWheel(10 * time.Millisecond)
-	defer tw.Stop()
-
-	// Recurring timer: its node returns to the pool on Stop.
-	recurring := tw.AddTimer(10*time.Millisecond, func() {}, false)
-	time.Sleep(30 * time.Millisecond)
-	recurring.Stop()
-
-	deadline := time.Now().Add(time.Second)
-	for tw.ActiveCount() != 0 {
-		if time.Now().After(deadline) {
-			t.Fatalf("ActiveCount = %d, want 0", tw.ActiveCount())
-		}
-		time.Sleep(time.Millisecond)
-	}
-
-	// One-shot reusing a pooled node: must fire exactly once.
-	var count atomic.Int32
-	tw.AddTimer(20*time.Millisecond, func() {
-		count.Add(1)
-	}, true)
-
-	time.Sleep(200 * time.Millisecond)
-	if c := count.Load(); c != 1 {
-		t.Fatalf("one-shot fired %d times after reusing a recurring node, want 1", c)
-	}
-}
-
-// Concurrent Add/Timer.Stop from many goroutines must be race-free and drain
-// cleanly while the wheel keeps running.
-func TestConcurrentStopAndAdd(t *testing.T) {
-	tw := NewTimeWheelWithHint(10*time.Millisecond, 1<<10)
-	tw.Start()
-	defer tw.Stop()
-
-	var wg sync.WaitGroup
-	for range 16 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for range 1000 {
-				timer := tw.AddTimer(time.Millisecond, func() {}, false)
-				timer.Stop()
-			}
-		}()
-	}
-	wg.Wait()
-
-	// The removeCmd reclaim is asynchronous: wait until the driver drains all removeCmds.
-	deadline := time.Now().Add(time.Second)
-	for tw.ActiveCount() != 0 {
-		if time.Now().After(deadline) {
-			t.Fatalf("ActiveCount = %d after concurrent Add/Stop, want 0", tw.ActiveCount())
-		}
-		time.Sleep(time.Millisecond)
-	}
-}
-
-// ---- NewTimer / NewScheduleTimer (construct-then-start) ----
-
-func TestNewTimer_NotStarted(t *testing.T) {
-	tw := newTestWheel(10 * time.Millisecond)
-	defer tw.Stop()
-
-	var fired atomic.Int32
-	timer := tw.NewTimer(30*time.Millisecond, func() {
-		fired.Store(1)
-	}, true)
-
-	// Constructed but not started: must not fire nor occupy the wheel.
-	time.Sleep(100 * time.Millisecond)
-	if fired.Load() != 0 {
-		t.Fatal("NewTimer fired before Start")
-	}
-	if got := tw.ActiveCount(); got != 0 {
-		t.Fatalf("ActiveCount = %d before Start, want 0", got)
-	}
-
-	timer.Start()
-	time.Sleep(100 * time.Millisecond)
-	if fired.Load() != 1 {
-		t.Fatal("NewTimer did not fire after Start")
-	}
-}
-
-func TestNewTimer_Recurring(t *testing.T) {
-	tw := newTestWheel(10 * time.Millisecond)
-	defer tw.Stop()
-
-	var count atomic.Int32
-	timer := tw.NewTimer(30*time.Millisecond, func() {
-		count.Add(1)
-	}, false)
-	timer.Start()
-
-	time.Sleep(200 * time.Millisecond)
-	if c := count.Load(); c < 4 {
-		t.Fatalf("recurring NewTimer fired %d times, expected >=4", c)
-	}
-}
-
-func TestNewScheduleTimer_NotStarted(t *testing.T) {
-	tw := newTestWheel(10 * time.Millisecond)
-	defer tw.Stop()
-
-	var count atomic.Int32
-	timer := tw.NewScheduleTimer(&EverySchedule{Interval: 30 * time.Millisecond}, func() {
-		count.Add(1)
-	})
-
-	// Constructed but not started: must not fire nor occupy the wheel.
-	time.Sleep(100 * time.Millisecond)
-	if count.Load() != 0 {
-		t.Fatal("NewScheduleTimer fired before Start")
-	}
-	if got := tw.ActiveCount(); got != 0 {
-		t.Fatalf("ActiveCount = %d before Start, want 0", got)
-	}
-
-	timer.Start()
-	time.Sleep(200 * time.Millisecond)
-	if c := count.Load(); c < 4 {
-		t.Fatalf("NewScheduleTimer fired %d times after Start, expected >=4", c)
-	}
-}
-
-func TestNewScheduleTimer_NoNext(t *testing.T) {
-	tw := newTestWheel(10 * time.Millisecond)
-	defer tw.Stop()
-
-	timer := tw.NewScheduleTimer(&nilSchedule{}, func() {})
-	timer.Start() // scheduler has no next expiry: nothing scheduled, no panic
-
-	if timer.IsRunning() {
-		t.Fatal("timer reported running when nothing was scheduled")
-	}
-	if got := tw.ActiveCount(); got != 0 {
-		t.Fatalf("ActiveCount = %d, want 0", got)
-	}
-}
-
-// ---- SetNext (dynamic next-delay callback) ----
-
-// ---- once + SetNext lifecycle ----
-//
-// A one-shot timer uses its *current* delay for each Start: the original delay
-// d before a SetNext, the fn() delay after one. Each Start fires exactly once
-// and then stops. SetNext never changes an already-queued fire (nextCmd only
-// records the callback).
-//
-//   - Scenario 1 (SetNext after the first Start): first fire at d, restart at fn().
-//   - Scenario 2 (SetNext before the first Start): the first fire already uses fn().
-//   - Scenario 3 (SetNext inside the callback) is an actor-layer pattern (the
-//     callback runs on the actor goroutine, the handle owner). It is not tested
-//     here because at the wheel layer callbacks run on the driver goroutine,
-//     which would race with the test goroutine driving the handle.
-
-func TestSetNext_Once_UsesNextFuncDelay(t *testing.T) {
-	tw := newTestWheel(10 * time.Millisecond)
-	defer tw.Stop()
-
-	var count atomic.Int32
-	timer := tw.NewTimer(100*time.Millisecond, func() {
-		count.Add(1)
-	}, true) // one-shot, not started; d=100ms
-	timer.SetNext(func() time.Duration { return 20 * time.Millisecond }) // use 20ms for the single fire
-	timer.Start()
-
-	time.Sleep(50 * time.Millisecond) // fired at ~20ms, well before d=100ms
-	if c := count.Load(); c != 1 {
-		t.Fatalf("once + SetNext fired %d times by 50ms, expected 1 (used nextFunc delay, not d)", c)
-	}
-	if timer.IsRunning() {
-		t.Fatal("timer still running after once fire")
-	}
-}
-
-func TestSetNext_Once_RunningNoRecompute(t *testing.T) {
-	tw := newTestWheel(10 * time.Millisecond)
-	defer tw.Stop()
-
-	var count atomic.Int32
-	timer := tw.AddTimer(150*time.Millisecond, func() {
-		count.Add(1)
-	}, true) // once, d=150ms
-	time.Sleep(50 * time.Millisecond) // still waiting for the first fire
-	timer.SetNext(func() time.Duration { return 10 * time.Millisecond })
-
-	// A nextCmd must NOT recompute a one-shot: the first fire stays at d=150ms.
-	// If it recomputed, the fire would move to ~60ms and count would be 1 here.
-	time.Sleep(50 * time.Millisecond) // now at ~100ms < d
-	if c := count.Load(); c != 0 {
-		t.Fatalf("once timer fired early (%d times), expected 0 (nextCmd must not recompute a one-shot)", c)
-	}
-
-	time.Sleep(80 * time.Millisecond) // now at ~180ms > d=150ms
-	if c := count.Load(); c != 1 {
-		t.Fatalf("once timer fired %d times, expected exactly 1", c)
-	}
-	if timer.IsRunning() {
-		t.Fatal("timer still running after once fire")
-	}
-}
-
-// Scenario 1: SetNext after the first Start — the restart uses the fn() delay.
-func TestSetNext_Once_StartAfterSetNext(t *testing.T) {
-	tw := newTestWheel(10 * time.Millisecond)
-	defer tw.Stop()
-
-	var count atomic.Int32
-	timer := tw.NewTimer(50*time.Millisecond, func() {
-		count.Add(1)
-	}, true) // once, d=50ms
-	timer.Start() // first Start: no nextFunc yet → fire at d=50ms
-
-	time.Sleep(80 * time.Millisecond)
-	if c := count.Load(); c != 1 {
-		t.Fatalf("first Start fired %d times, expected 1 (d=50ms)", c)
-	}
-
-	timer.SetNext(func() time.Duration { return 20 * time.Millisecond })
-	timer.Start() // restart: nextFunc set → fire at fn()=20ms
-
-	time.Sleep(40 * time.Millisecond) // 20ms after restart
-	if c := count.Load(); c != 2 {
-		t.Fatalf("after restart fired %d times, expected 2 (SetNext delay used)", c)
-	}
-}
-
-func TestSetNext_StopsOnNonPositive(t *testing.T) {
-	tw := newTestWheel(10 * time.Millisecond)
-	defer tw.Stop()
-
-	var count atomic.Int32
-	timer := tw.AddTimer(20*time.Millisecond, func() {
-		count.Add(1)
-	}, false) // recurring
-	timer.SetNext(func() time.Duration { return 0 }) // first fire at d, then stop
-
-	time.Sleep(200 * time.Millisecond)
-	if c := count.Load(); c != 1 {
-		t.Fatalf("timer fired %d times, expected 1 (first fire at d, then SetNext(0) stops)", c)
-	}
-	if timer.IsRunning() {
-		t.Fatal("timer reported running after SetNext returned 0")
-	}
-}
-
-func TestSetNext_DynamicSequence(t *testing.T) {
-	tw := newTestWheel(10 * time.Millisecond)
-	defer tw.Stop()
-
-	delays := []time.Duration{20 * time.Millisecond, 40 * time.Millisecond, 0}
-	var idx atomic.Int32
-	var count atomic.Int32
-	timer := tw.AddTimer(20*time.Millisecond, func() {
-		count.Add(1)
-	}, false)
-	timer.SetNext(func() time.Duration {
-		i := idx.Add(1)
-		if int(i-1) >= len(delays) {
-			return 0
-		}
-		return delays[i-1]
-	})
-	// fn is invoked after each fire: first fire at d=20ms → delays[0] (20ms) →
-	// fire → delays[1] (40ms) → fire → delays[2] (0) stop. Total 3 fires.
-
-	time.Sleep(400 * time.Millisecond)
-	if c := count.Load(); c != 3 {
-		t.Fatalf("dynamic sequence fired %d times, expected 3 (20ms,40ms then stop)", c)
-	}
-}
-
-func TestNew_ThenSetNext_ThenStart(t *testing.T) {
-	tw := newTestWheel(10 * time.Millisecond)
-	defer tw.Stop()
-
-	var count atomic.Int32
-	timer := tw.NewTimer(30*time.Millisecond, func() {
-		count.Add(1)
-	}, false) // recurring, not started
-	timer.SetNext(func() time.Duration { return 30 * time.Millisecond })
-	timer.Start()
-
-	time.Sleep(250 * time.Millisecond)
-	if c := count.Load(); c < 4 {
-		t.Fatalf("New+SetNext+Start fired %d times, expected >=4", c)
-	}
-}
-
-func TestSetNext_NilClears(t *testing.T) {
-	tw := newTestWheel(10 * time.Millisecond)
-	defer tw.Stop()
-
-	var count atomic.Int32
-	timer := tw.AddTimer(20*time.Millisecond, func() {
-		count.Add(1)
-	}, true) // one-shot
-	timer.SetNext(func() time.Duration { return 20 * time.Millisecond })
-	timer.SetNext(nil) // revert to one-shot
-
-	time.Sleep(200 * time.Millisecond)
-	if c := count.Load(); c != 1 {
-		t.Fatalf("SetNext(nil) fired %d times, expected exactly 1", c)
-	}
-}
-
-func TestSetNext_StopStartKeepsDynamic(t *testing.T) {
-	tw := newTestWheel(10 * time.Millisecond)
-	defer tw.Stop()
-
-	var count atomic.Int32
-	timer := tw.AddTimer(30*time.Millisecond, func() {
-		count.Add(1)
-	}, false)
-	timer.SetNext(func() time.Duration { return 30 * time.Millisecond })
-	timer.Stop()
-	timer.Start() // nextFunc must persist across restart
-
-	time.Sleep(150 * time.Millisecond)
-	if c := count.Load(); c < 3 {
-		t.Fatalf("timer fired %d times after restart, expected >=3 (nextFunc persisted)", c)
-	}
-}
-
-func TestSetNext_RejectedOnSchedule(t *testing.T) {
-	tw := newTestWheel(10 * time.Millisecond)
-	defer tw.Stop()
-
-	var count atomic.Int32
-	timer := tw.AddScheduleTimer(&EverySchedule{Interval: 30 * time.Millisecond}, func() {
-		count.Add(1)
-	})
-	timer.SetNext(func() time.Duration { return time.Hour }) // rejected: schedule is its own system
-	timer.SetNext(nil)                                       // also rejected, no panic
-
-	if timer.nextFunc != nil {
-		t.Fatal("SetNext was accepted on a schedule-driven timer")
-	}
-
-	time.Sleep(250 * time.Millisecond)
-	if c := count.Load(); c < 5 {
-		t.Fatalf("schedule timer fired %d times, expected >=5", c)
-	}
-}
-
-func TestSetNext_RaceFree(t *testing.T) {
-	tw := newTestWheel(10 * time.Millisecond)
-	defer tw.Stop()
-
-	var count atomic.Int32
-	timer := tw.AddTimer(20*time.Millisecond, func() {
-		count.Add(1)
-	}, false)
-	timer.SetNext(func() time.Duration { return 20 * time.Millisecond })
-
-	time.Sleep(80 * time.Millisecond)
-	for range 10 {
-		timer.SetNext(func() time.Duration { return 20 * time.Millisecond })
-		time.Sleep(time.Millisecond)
-	}
-	if count.Load() == 0 {
-		t.Fatal("timer did not fire with SetNext")
-	}
-}
-
 // Starting timers after Stop must not block and must not arm the timer.
 func TestStartAfterStop(t *testing.T) {
 	tw := NewTimeWheel(10 * time.Millisecond)
@@ -1057,40 +491,20 @@ func TestStartAfterStop(t *testing.T) {
 	go func() {
 		defer close(done)
 
-		timer := tw.NewTimer(20*time.Millisecond, func() { fired.Add(1) }, true)
-		timer.Start()
-		if timer.Scheduled() {
-			t.Errorf("Scheduled() = true after Stop")
+		if tw.AddOnce(1, 20*time.Millisecond, func() { fired.Add(1) }) {
+			t.Errorf("AddOnce after Stop returned true")
 		}
-		if timer.IsRunning() {
-			t.Errorf("IsRunning() = true after Stop")
+		if tw.AddInterval(2, 20*time.Millisecond, func() { fired.Add(1) }) {
+			t.Errorf("AddInterval after Stop returned true")
 		}
-
-		added := tw.AddTimer(20*time.Millisecond, func() { fired.Add(1) }, false)
-		if added == nil || added.Scheduled() {
-			t.Errorf("AddTimer after Stop should return an unscheduled timer")
-		}
-
-		// Recurring timer with SetNext must also be inert after Stop.
-		nextTimer := tw.NewTimer(20*time.Millisecond, func() { fired.Add(1) }, false)
-		nextTimer.SetNext(func() time.Duration { return time.Second })
-		nextTimer.Start()
-		if nextTimer.Scheduled() {
-			t.Errorf("SetNext timer Scheduled() = true after Stop")
-		}
-
-		if st := tw.AddScheduleTimer(&EverySchedule{Interval: 20 * time.Millisecond}, func() { fired.Add(1) }); st != nil {
-			t.Errorf("AddScheduleTimer after Stop = %v, want nil", st)
-		}
-
-		tw.RemoveTimer(timer.ID())
-		tw.RemoveTimer(0)
+		tw.Remove(1)
+		tw.Remove(0)
 	}()
 
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
-		t.Fatal("timer submission after Stop blocked")
+		t.Fatal("submission after Stop blocked")
 	}
 
 	time.Sleep(100 * time.Millisecond)
@@ -1116,20 +530,18 @@ func TestConcurrentSubmitAndStop(t *testing.T) {
 
 	const workers = 16
 	const iters = 300
+	var seq atomic.Uint64
 	for range workers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for range iters {
-				timer := tw.AddTimer(time.Hour, func() {}, false)
-				if timer != nil && timer.ID()%2 == 0 {
-					timer.Stop()
+				id := seq.Add(1)
+				tw.AddInterval(id, time.Hour, func() {})
+				if id%2 == 0 {
+					tw.Remove(id)
 				}
-				tw.RemoveTimer(timer.ID())
-
-				tm := tw.NewTimer(50*time.Millisecond, func() {}, true)
-				tm.Start()
-				tm.Stop()
+				tw.AddOnce(seq.Add(1), 50*time.Millisecond, func() {})
 			}
 		}()
 	}
@@ -1152,9 +564,7 @@ func TestConcurrentSubmitAndStop(t *testing.T) {
 	default:
 		t.Fatal("Stop did not complete")
 	}
-	tm := tw.NewTimer(time.Millisecond, func() {}, true)
-	tm.Start()
-	if tm.Scheduled() {
-		t.Fatal("scheduled after Stop")
+	if tw.AddOnce(999999, time.Millisecond, func() {}) {
+		t.Fatal("AddOnce succeeded after Stop")
 	}
 }

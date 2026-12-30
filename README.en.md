@@ -46,7 +46,7 @@ When developing multiple modules locally (e.g. the framework + `components/*`), 
 | Frontend Access | Connector + protocol parser + Session + per-connection Agent Actor; supports Pomelo and Simple protocols |
 | Message Serialization | Protobuf by default, JSON supported, custom `ISerializer` possible |
 | Logger & Error Codes | zap-based structured logging with file rotation; hierarchical status codes and structured error types |
-| Utility Library | 21 `extend/*` utility packages: timing wheel, Snowflake, compression, encryption, collections, rate limiting, and more |
+| Utility Library | 22 `extend/*` utility packages: timing wheel, schedule policies, Snowflake, compression, encryption, collections, rate limiting, and more |
 | Component Library | Standalone repository components such as data-config, etcd, gin, gorm, mongo, cron, gops |
 
 ---
@@ -655,11 +655,11 @@ Built on [uber-go/zap](https://github.com/uber-go/zap):
 
 ### Extend Library
 
-The framework includes 21 utility packages:
+The framework includes 22 utility packages:
 
 | Category | Packages |
 |----------|----------|
-| **Time** | `time_wheel` (hierarchical timing wheel), `time` (time helpers, offsets/travel) |
+| **Time** | `time_wheel` (hierarchical timing wheel), `schedule` (scheduling policies computing the next execution time), `time` (time helpers, offsets/travel) |
 | **ID Generation** | `snowflake` (distributed unique ID), `nuid` |
 | **Data Processing** | `compress` (deflate/inflate), `crypto` (MD5, CRC32, Base64), `gob`, `json` |
 | **Collections** | `map`, `slice`, `queue`, `string` |
@@ -675,7 +675,8 @@ p.Timer().Add(time.Second, func() { /* ... */ })
 tw := ctimeWheel.NewTimeWheel(time.Millisecond * 10)
 tw.Start()
 defer tw.Stop()
-tw.AddTimer(time.Second, func() { /* ... */ }, false) // false=periodic, true=one-shot
+tw.AddInterval(1, time.Second, func() { /* ... */ }) // periodic (unique id)
+tw.AddOnce(2, time.Second, func() { /* ... */ })     // one-shot
 
 // Snowflake distributed unique ID
 node, err := csnowflake.NewNode(1)

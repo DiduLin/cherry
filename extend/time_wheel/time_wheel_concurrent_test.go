@@ -7,13 +7,15 @@ import (
 	"time"
 )
 
-// Interleaving Stop and Timer.Stop must not deadlock
-func TestConcurrentStopAndTimerStop(t *testing.T) {
+// Interleaving Stop and Remove must not deadlock
+func TestConcurrentStopAndRemove(t *testing.T) {
 	tw := newTestWheel(10 * time.Millisecond)
 
-	timers := make([]*Timer, 0, 1000)
-	for range 1000 {
-		timers = append(timers, tw.AddTimer(time.Hour, func() {}, false))
+	ids := make([]uint64, 0, 1000)
+	for i := range 1000 {
+		id := uint64(i + 1)
+		ids = append(ids, id)
+		tw.AddInterval(id, time.Hour, func() {})
 	}
 
 	var wg sync.WaitGroup
@@ -22,12 +24,12 @@ func TestConcurrentStopAndTimerStop(t *testing.T) {
 		defer wg.Done()
 		tw.Stop()
 	}()
-	for _, timer := range timers {
+	for _, id := range ids {
 		wg.Add(1)
-		go func(tm *Timer) {
+		go func(id uint64) {
 			defer wg.Done()
-			tm.Stop()
-		}(timer)
+			tw.Remove(id)
+		}(id)
 	}
 
 	done := make(chan struct{})
@@ -38,22 +40,7 @@ func TestConcurrentStopAndTimerStop(t *testing.T) {
 	select {
 	case <-done:
 	case <-time.After(10 * time.Second):
-		t.Fatal("deadlock between Stop and Timer.Stop")
-	}
-}
-
-// A panicking dispatch callback must not kill the driver goroutine
-func TestDispatchPanicDoesNotKillWheel(t *testing.T) {
-	tw := newTestWheel(10 * time.Millisecond)
-	defer tw.Stop()
-
-	var fired atomic.Int32
-	tw.AddTimer(20*time.Millisecond, func() { panic("boom") }, true)
-	tw.AddTimer(40*time.Millisecond, func() { fired.Store(1) }, true)
-
-	time.Sleep(200 * time.Millisecond)
-	if fired.Load() != 1 {
-		t.Fatal("wheel died after dispatch panic")
+		t.Fatal("deadlock between Stop and Remove")
 	}
 }
 
@@ -62,9 +49,8 @@ func TestAddBeforeStart(t *testing.T) {
 	tw := NewTimeWheel(10 * time.Millisecond)
 
 	var fired atomic.Int32
-	timer := tw.AddTimer(50*time.Millisecond, func() { fired.Store(1) }, true)
-	if timer == nil {
-		t.Fatal("AddOnce returned nil")
+	if !tw.AddOnce(1, 50*time.Millisecond, func() { fired.Store(1) }) {
+		t.Fatal("AddOnce before Start returned false")
 	}
 
 	tw.Start()
@@ -76,19 +62,18 @@ func TestAddBeforeStart(t *testing.T) {
 	}
 }
 
-// Cancel immediately removes the node; ActiveCount drops to zero
+// Remove frees nodes; ActiveCount drops to zero
 func TestCancelFreesNode(t *testing.T) {
 	tw := NewTimeWheelWithHint(10*time.Millisecond, 1024)
 	tw.Start()
 	defer tw.Stop()
 
 	const n = 1000
-	timers := make([]*Timer, n)
-	for i := range timers {
-		timers[i] = tw.AddTimer(time.Hour, func() {}, true)
+	for i := range n {
+		tw.AddOnce(uint64(i+1), time.Hour, func() {})
 	}
 
-	// wait until all addCmds are consumed (AddOnce submits asynchronously)
+	// wait until all addCmds are consumed (submission is asynchronous)
 	deadline := time.Now().Add(2 * time.Second)
 	for tw.ActiveCount() != int64(n) {
 		if time.Now().After(deadline) {
@@ -96,14 +81,14 @@ func TestCancelFreesNode(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	for _, tm := range timers {
-		tm.Stop()
+	for i := range n {
+		tw.Remove(uint64(i + 1))
 	}
 	// The removeCmd reclaim is asynchronous; wait until the driver drains all removeCmds.
 	deadline = time.Now().Add(2 * time.Second)
 	for tw.ActiveCount() != 0 {
 		if time.Now().After(deadline) {
-			t.Fatalf("ActiveCount = %d after cancel, want 0", tw.ActiveCount())
+			t.Fatalf("ActiveCount = %d after Remove, want 0", tw.ActiveCount())
 		}
 		time.Sleep(time.Millisecond)
 	}
@@ -116,20 +101,23 @@ func BenchmarkAddOnceHint(b *testing.B) {
 	defer tw.Stop()
 
 	b.ResetTimer()
+	var id atomic.Uint64
 	for b.Loop() {
-		tw.AddTimer(time.Hour, func() {}, true)
+		tw.AddOnce(id.Add(1), time.Hour, func() {})
 	}
 }
 
-// Million-scale benchmark: add then cancel (immediate detach cost)
+// Million-scale benchmark: add then remove cost
 func BenchmarkCancelHint(b *testing.B) {
 	tw := NewTimeWheelWithHint(10*time.Millisecond, 1<<20)
 	tw.Start()
 	defer tw.Stop()
 
 	b.ResetTimer()
+	var id atomic.Uint64
 	for b.Loop() {
-		timer := tw.AddTimer(time.Hour, func() {}, true)
-		timer.Stop()
+		n := id.Add(1)
+		tw.AddOnce(n, time.Hour, func() {})
+		tw.Remove(n)
 	}
 }

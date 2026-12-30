@@ -1,28 +1,26 @@
 // Package cherryTimeWheel implements a 5-level hierarchical timer wheel.
 //
+// The wheel is a pure timing primitive: it knows nothing about timers,
+// schedulers or business logic. Callers register one-shot or fixed-interval
+// callbacks under a caller-supplied id and cancel them by id.
+//
 // Architecture:
 //   - 512 slots (256 near + 4×64 levels)
 //   - Single driver goroutine, lock-free
 //   - MPSC submission via timerCmd interface
-//   - timerNode is owned 1:1 by its Timer handle (no object pool; a node lives as
-//     long as its handle and is reclaimed by GC)
-//   - Dispatch runs synchronously in the driver goroutine and only fires timers;
-//     callbacks must be lightweight (business logic is pushed to actor queues by
-//     the upper layer, not executed inside the wheel)
-//   - A timer armed via SetNext recomputes its next delay after every fire; a
-//     non-positive delay stops it (dynamic interval mode)
+//   - timerNode is owned exclusively by the driver goroutine
+//   - Dispatch runs synchronously in the driver goroutine and only fires the
+//     registered callback; callbacks must be lightweight (business logic is
+//     pushed to actor queues by the upper layer, not executed inside the wheel)
 //
 // Concurrency:
 //   - Start/Stop are lifecycle methods and MUST be called serially from a single
 //     goroutine (the caller serializes them); they are not synchronized internally.
-//   - submitAdd/submitRemove are safe to call from any number of goroutines concurrently.
-//   - A *Timer handle is NOT goroutine-safe; drive it from the single goroutine
-//     that created it.
-//   - Timer.Stop is immediate: the node's running flag is cleared atomically, so no
-//     new callback starts after Stop returns (a callback already executing is not
-//     interrupted). A remove command is still queued to reclaim the node.
+//   - AddOnce/AddInterval/Remove are safe to call from any number of goroutines concurrently.
 //   - timerNode / nodeMap / wheel slots are owned by the driver goroutine and are
-//     only touched there (the atomic running flag is also written by Stop).
+//     only touched there.
+//   - Remove is asynchronous: the removal is queued to the driver, so a callback
+//     already dispatching may still fire once.
 //
 // Cascade (bitwise, branch-free):
 //
@@ -37,8 +35,8 @@
 //     to a wrong slot and fire early, so keep delays within this ceiling.
 //   - The wheel advances on a fixed ticker instead of sleeping until the next
 //     expiry, so it burns a little CPU even when idle (negligible at 10ms).
-//   - submitAdd/submitRemove use a bounded MPSC buffer; AddTimer/RemoveTimer block
-//     under backpressure, which only happens if the driver goroutine stalls. Once
+//   - AddOnce/AddInterval/Remove use a bounded MPSC buffer and block under
+//     backpressure, which only happens if the driver goroutine stalls. Once
 //     Stop is called, pending and subsequent submits return without blocking.
 //   - Stop is terminal: once stopped, the wheel is closed and cannot be restarted
 //     (Start becomes a no-op); create a new wheel instead.
@@ -67,7 +65,7 @@ const (
 
 // TimeWheel is a 5-level hierarchical timer wheel.
 // Wheel advance is serialized in a single driver goroutine; command submission
-// (submitAdd/submitRemove) is concurrent from many goroutines.
+// (AddOnce/AddInterval/Remove) is concurrent from many goroutines.
 type TimeWheel struct {
 	near      [NEAR_SIZE]*timerNode     // level 0: 256 slots, 1-tick precision
 	t         [4][LEVEL_SIZE]*timerNode // levels 1~4: 64 slots each
@@ -179,17 +177,6 @@ func (tw *TimeWheel) submitRemove(id uint64) {
 	}
 }
 
-// submitNext enqueues a dynamic next-delay callback update for the driver. Thread-safe.
-func (tw *TimeWheel) submitNext(id uint64, fn func() time.Duration) {
-	if tw.stopped.Load() {
-		return
-	}
-	select {
-	case tw.submitCh <- &nextCmd{id: id, fn: fn}:
-	case <-tw.done:
-	}
-}
-
 // drainCmds processes any backlogged commands (driver goroutine only).
 func (tw *TimeWheel) drainCmds() {
 	for {
@@ -205,25 +192,20 @@ func (tw *TimeWheel) drainCmds() {
 // ---- Internal (driver goroutine only) ----
 
 // reset removes node from nodeMap (if it is still the current entry) and clears
-// its callback and schedule. The node stays alive while its Timer handle still
-// references it (running=false marks it finished). Caller owns the activeNum
-// adjustment.
+// its callback, interval and list links. Caller owns the activeNum adjustment.
 func (tw *TimeWheel) reset(node *timerNode) {
 	if n, ok := tw.nodeMap[node.id]; ok && n == node {
 		delete(tw.nodeMap, node.id)
 	}
 	node.cb = nil
 	node.interval = 0
-	node.schedule = nil
-	node.nextFunc = nil
 	node.next = nil
 	node.prev = nil
 }
 
 func (tw *TimeWheel) handleAddNode(node *timerNode) {
-	// Defensive: replace a stale node with the same id if one is still present.
-	// Only happens if the single-goroutine Timer contract is violated (e.g. a
-	// concurrent Start); detach and reset it so it isn't leaked.
+	// Defensive: replace a stale node with the same id if one is still present
+	// (e.g. a re-add of the same id before the old one expired).
 	if old, ok := tw.nodeMap[node.id]; ok {
 		tw.detachNode(old)
 		tw.reset(old)
@@ -284,13 +266,7 @@ func (tw *TimeWheel) cascade(level int, current int64) {
 	head := detachList(&tw.t[level][idx])
 	for node := head; node != nil; {
 		next := node.next
-		if node.running.Load() {
-			tw.enqueue(node)
-		} else {
-			// A cancelled node left in a slot is stopped consistently with dispatchList.
-			tw.stopNode(node)
-			tw.activeNum.Add(-1)
-		}
+		tw.enqueue(node)
 		node = next
 	}
 	if idx == 0 {
@@ -331,20 +307,12 @@ func (tw *TimeWheel) enqueue(node *timerNode) {
 // ---- Expiry & dispatch ----
 
 // dispatchList processes expired timers: runs the callback, then either
-// reschedules (schedule / recurring) or resets (one-shot).
+// reschedules (fixed interval) or finishes (one-shot).
 func (tw *TimeWheel) dispatchList(head *timerNode) {
 	for node := head; node != nil; {
 		next := node.next
 		if n, ok := tw.nodeMap[node.id]; ok && n == node {
 			delete(tw.nodeMap, node.id)
-		}
-
-		// Cancelled by Stop: stop without firing.
-		if !node.running.Load() {
-			tw.stopNode(node)
-			tw.activeNum.Add(-1)
-			node = next
-			continue
 		}
 
 		cutils.Try(func() {
@@ -353,28 +321,11 @@ func (tw *TimeWheel) dispatchList(head *timerNode) {
 			clog.Warnf("[time_wheel] dispatch panic. id=%d, err=%s", node.id, errString)
 		})
 
-		switch {
-		case node.schedule != nil:
-			// AddScheduleTimer: reschedule by the scheduler until it returns zero time.
-			if nextExp := node.schedule.Next(tw.ticksToTime(tw.nowTicks())); !nextExp.IsZero() {
-				node.expire = tw.timeToTicks(nextExp)
-				tw.handleAddNode(node)
-			} else {
-				tw.stopNode(node)
-			}
-		case node.nextFunc != nil && node.interval > 0:
-			// SetNext dynamic mode (recurring only): recompute the next delay after
-			// every fire. A one-shot keeps its once semantics and stops here.
-			if tw.rearmNext(node) {
-				tw.handleAddNode(node)
-			}
-		case node.interval > 0:
-			// Recurring: reschedule at a fixed interval.
+		if node.interval > 0 {
 			ticks := max(tw.durationToTicks(node.interval), 1)
 			node.expire = tw.nowTicks() + ticks
 			tw.handleAddNode(node)
-		default:
-			// One-shot: stop.
+		} else {
 			tw.stopNode(node)
 		}
 
@@ -385,125 +336,45 @@ func (tw *TimeWheel) dispatchList(head *timerNode) {
 
 // ---- Public API ----
 
-// NewTimer creates a timer bound to the wheel without starting it. Call Start
-// to submit it to the driver. A one-shot timer (once=true) fires once; a
-// recurring timer fires at a fixed interval.
-func (tw *TimeWheel) NewTimer(d time.Duration, f func(), once bool) *Timer {
-	return &Timer{
-		id:   nextID(),
-		tw:   tw,
-		d:    d,
-		f:    f,
-		once: once,
+// AddOnce schedules cb to fire once after delay under the given id.
+// Returns false if the wheel is stopped or cb is nil.
+func (tw *TimeWheel) AddOnce(id uint64, delay time.Duration, cb func()) bool {
+	if cb == nil {
+		return false
 	}
+	return tw.submitAdd(tw.newNode(id, delay, 0, cb))
 }
 
-// NewScheduleTimer creates a Scheduler-driven timer without starting it. Call
-// Start to compute the first expiry and submit it to the driver.
-func (tw *TimeWheel) NewScheduleTimer(s Scheduler, f func()) *Timer {
-	return &Timer{
-		id:       nextID(),
-		tw:       tw,
-		f:        f,
-		schedule: s,
+// AddInterval schedules cb to fire repeatedly at interval under the given id.
+// Returns false if the wheel is stopped, interval is non-positive or cb is nil.
+func (tw *TimeWheel) AddInterval(id uint64, interval time.Duration, cb func()) bool {
+	if cb == nil || interval <= 0 {
+		return false
 	}
+	return tw.submitAdd(tw.newNode(id, interval, interval, cb))
 }
 
-// AddTimer creates a timer and starts it immediately. A one-shot timer
-// (once=true) fires a single time and then finishes; a recurring timer fires
-// repeatedly at the given interval.
-func (tw *TimeWheel) AddTimer(d time.Duration, f func(), once bool) *Timer {
-	t := tw.NewTimer(d, f, once)
-	t.Start()
-	return t
-}
-
-// AddScheduleTimer creates a Scheduler-driven timer and starts it immediately.
-// It returns nil when the scheduler reports no next expiry.
-func (tw *TimeWheel) AddScheduleTimer(s Scheduler, f func()) *Timer {
-	t := tw.NewScheduleTimer(s, f)
-	t.Start()
-	if t.node == nil {
-		return nil // scheduler reported no next expiry
-	}
-	return t
-}
-
-// RemoveTimer stops the timer with the given id. Asynchronous: the removal is
+// Remove cancels the timer with the given id. Asynchronous: the removal is
 // queued to the driver, so a callback already dispatching may still fire once.
-// Use Timer.Stop for an immediate cancel via the handle.
-func (tw *TimeWheel) RemoveTimer(id uint64) {
+func (tw *TimeWheel) Remove(id uint64) {
 	tw.submitRemove(id)
 }
 
-// newNode builds a node that fires once after delay. The caller sets interval
-// for recurring timers or assigns the node to the handle.
-func (tw *TimeWheel) newNode(id uint64, f func(), delay time.Duration) *timerNode {
-	node := &timerNode{id: id}
+// newNode builds a node that fires after delay. interval > 0 marks a recurring node.
+func (tw *TimeWheel) newNode(id uint64, delay, interval time.Duration, cb func()) *timerNode {
+	node := &timerNode{
+		id:       id,
+		cb:       cb,
+		interval: interval,
+	}
 	node.expire = tw.nowTicks() + max(tw.durationToTicks(delay), 1)
-	node.cb = f
-	node.running.Store(true)
 	return node
 }
 
-// startNode builds a node bound to the given timer parameters. A recurring
-// timer (once=false) carries its interval for the driver to reschedule; a
-// one-shot keeps interval zero. The caller assigns the returned node to the
-// timer handle and submits it.
-func (tw *TimeWheel) startNode(id uint64, f func(), d time.Duration, once bool) *timerNode {
-	node := tw.newNode(id, f, d)
-	if !once {
-		node.interval = d
-	}
-	return node
-}
-
-// nextDelay runs node.nextFunc with panic protection and returns the delay;
-// a non-positive result means the timer should stop. Driver goroutine only.
-func (tw *TimeWheel) nextDelay(node *timerNode) time.Duration {
-	var next time.Duration
-	cutils.Try(func() {
-		next = node.nextFunc()
-	}, func(errString string) {
-		clog.Warnf("[time_wheel] nextFunc panic. id=%d, err=%s", node.id, errString)
-	})
-	return next
-}
-
-// stopNode marks a node finished and releases it from the wheel. Driver
-// goroutine only. Callers handle detach (if the node is still in a slot) and
-// activeNum accounting.
+// stopNode releases a node from the wheel. Driver goroutine only. Callers
+// handle detach (if the node is still in a slot) and activeNum accounting.
 func (tw *TimeWheel) stopNode(node *timerNode) {
-	node.running.Store(false)
 	tw.reset(node)
-}
-
-// rearmNext computes the next fire from node.nextFunc and returns whether the
-// node should be re-enqueued; a non-positive delay stops it. Driver goroutine
-// only; the caller re-enqueues (and accounts activeNum) per its context.
-func (tw *TimeWheel) rearmNext(node *timerNode) bool {
-	if next := tw.nextDelay(node); next > 0 {
-		node.expire = tw.nowTicks() + max(tw.durationToTicks(next), 1)
-		return true
-	}
-	tw.stopNode(node)
-	return false
-}
-
-// scheduleNode builds a node from the scheduler's first expiry, or returns nil
-// when the scheduler reports no next expiry. The caller assigns the returned
-// node to the timer handle and submits it.
-func (tw *TimeWheel) scheduleNode(id uint64, s Scheduler, f func()) *timerNode {
-	firstExp := s.Next(time.Now())
-	if firstExp.IsZero() {
-		return nil
-	}
-	node := &timerNode{id: id}
-	node.expire = tw.timeToTicks(firstExp)
-	node.cb = f
-	node.schedule = s
-	node.running.Store(true)
-	return node
 }
 
 // ---- Time conversion ----
@@ -522,25 +393,7 @@ func (tw *TimeWheel) nowTicks() int64 {
 	return tw.elapsedTicks()
 }
 
-// timeToTicks converts a time to ticks (Scheduler rescheduling, keeps wall-clock semantics).
-func (tw *TimeWheel) timeToTicks(t time.Time) int64 {
-	st := tw.startTime.Load()
-	if st == nil {
-		return 0
-	}
-	return int64(t.Sub(*st) / tw.tickDur)
-}
-
 // durationToTicks converts a duration to a tick count.
 func (tw *TimeWheel) durationToTicks(d time.Duration) int64 {
 	return int64(d / tw.tickDur)
-}
-
-// ticksToTime converts a tick count to a time (Scheduler rescheduling).
-func (tw *TimeWheel) ticksToTime(ticks int64) time.Time {
-	st := tw.startTime.Load()
-	if st == nil {
-		return time.Time{}
-	}
-	return st.Add(time.Duration(ticks) * tw.tickDur)
 }

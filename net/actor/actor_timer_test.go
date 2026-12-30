@@ -1,100 +1,85 @@
 package cherryActor
 
 import (
-	ccode "github.com/cherry-game/cherry/code"
-	ctimeWheel "github.com/cherry-game/cherry/extend/time_wheel"
 	"testing"
 	"time"
+
+	ccode "github.com/cherry-game/cherry/code"
+	cschedule "github.com/cherry-game/cherry/extend/schedule"
 )
 
-type onceCleanupHandler struct {
+type timerTestHandler struct {
 	Base
-	id     uint64
-	result chan bool
+	alias  string
+	onInit func(h *timerTestHandler)
 }
 
-func (*onceCleanupHandler) AliasID() string { return "once_cleanup" }
+func (p *timerTestHandler) AliasID() string { return p.alias }
 
-func (p *onceCleanupHandler) OnInit() {
-	var id uint64
-	h := p.Timer().AddOnce(20*time.Millisecond, func() {
-		_, found := p.Actor.timer.timerInvokeMap[id]
-		p.result <- !found && len(p.Actor.timer.timerInvokeMap) == 0
-	})
-	id = h.ID()
-	p.id = id
-}
+func (p *timerTestHandler) OnInit() { p.onInit(p) }
 
-// A one-shot timer entry must be removed from timerInvokeMap after it fires.
-func TestTimerOneShotAutoCleanup(t *testing.T) {
+func runTimerTest(t *testing.T, onInit func(h *timerTestHandler)) *System {
+	t.Helper()
+
 	s := NewSystem()
 	s.Start(&callWaitTestApp{})
-	defer s.Stop()
+	t.Cleanup(s.Stop)
 
-	h := &onceCleanupHandler{result: make(chan bool, 1)}
-	if _, errCode := s.CreateActor("once_cleanup", h); ccode.IsFail(errCode) {
+	h := &timerTestHandler{alias: "timer_test", onInit: onInit}
+	if _, errCode := s.CreateActor(h.alias, h); ccode.IsFail(errCode) {
 		t.Fatalf("create actor: errCode = %d", errCode)
 	}
+	return s
+}
+
+func TestTimerOneShotAutoCleanup(t *testing.T) {
+	result := make(chan bool, 1)
+
+	runTimerTest(t, func(h *timerTestHandler) {
+		var handle ITimerHandle
+		handle = h.Timer().AddOnce(20*time.Millisecond, func() {
+			_, found := h.Actor.timer.timers[handle.ID()]
+			result <- !found && len(h.Actor.timer.timers) == 0
+		})
+	})
 
 	select {
-	case cleaned := <-h.result:
+	case cleaned := <-result:
 		if !cleaned {
-			t.Fatal("one-shot timer entry remained in timerInvokeMap after firing")
+			t.Fatal("one-shot timer entry remained in actorTimer.timers after firing")
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("one-shot timer did not fire")
 	}
-
-	actor, found := s.GetActor("once_cleanup")
-	if !found {
-		t.Fatal("actor not found")
-	}
-	if _, found := actor.timer.timerInvokeMap[h.id]; found {
-		t.Fatal("one-shot timer entry remained in timerInvokeMap")
-	}
 }
 
-type oncePanicHandler struct {
-	Base
-	id    uint64
-	fired chan struct{}
-}
-
-func (*oncePanicHandler) AliasID() string { return "once_panic" }
-
-func (p *oncePanicHandler) OnInit() {
-	var id uint64
-	h := p.Timer().AddOnce(20*time.Millisecond, func() {
-		p.id = id
-		close(p.fired)
-		panic("one-shot timer panic")
-	})
-	id = h.ID()
-}
-
-// A panicking one-shot callback must still have its entry removed by invoke.
 func TestTimerOneShotPanicAutoCleanup(t *testing.T) {
-	s := NewSystem()
-	s.Start(&callWaitTestApp{})
-	defer s.Stop()
+	fired := make(chan struct{})
+	cleaned := make(chan bool, 1)
 
-	h := &oncePanicHandler{fired: make(chan struct{})}
-	if _, errCode := s.CreateActor("once_panic", h); ccode.IsFail(errCode) {
-		t.Fatalf("create actor: errCode = %d", errCode)
-	}
+	runTimerTest(t, func(h *timerTestHandler) {
+		h.Timer().AddOnce(20*time.Millisecond, func() {
+			close(fired)
+			panic("one-shot timer panic")
+		})
+		h.Timer().AddOnce(80*time.Millisecond, func() {
+			cleaned <- len(h.Actor.timer.timers) == 0
+		})
+	})
 
 	select {
-	case <-h.fired:
+	case <-fired:
 	case <-time.After(5 * time.Second):
 		t.Fatal("panicking one-shot timer did not fire")
 	}
 
-	actor, found := s.GetActor("once_panic")
-	if !found {
-		t.Fatal("actor not found")
-	}
-	if _, found := actor.timer.timerInvokeMap[h.id]; found {
-		t.Fatal("one-shot timer entry remained in timerInvokeMap after panic")
+	select {
+	case ok := <-cleaned:
+		if !ok {
+			t.Fatal("one-shot timer entry remained in actorTimer.timers after panic")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("cleanup probe did not run")
 	}
 }
 
@@ -103,104 +88,57 @@ type recurringResult struct {
 	removed  bool
 }
 
-type recurringRetainHandler struct {
-	Base
-	id     uint64
-	fires  int
-	result chan recurringResult
-}
-
-func (*recurringRetainHandler) AliasID() string { return "recurring_retain" }
-
-func (p *recurringRetainHandler) OnInit() {
-	var id uint64
-	h := p.Timer().Add(20*time.Millisecond, func() {
-		p.fires++
-		if p.fires < 2 {
-			return
-		}
-
-		_, retained := p.Actor.timer.timerInvokeMap[id]
-		p.Timer().Remove(id)
-		_, stillExists := p.Actor.timer.timerInvokeMap[id]
-		p.result <- recurringResult{retained: retained, removed: !stillExists}
-	})
-	id = h.ID()
-	p.id = id
-}
-
-// A recurring timer entry must stay in timerInvokeMap after firing and be
-// removed only by Remove.
 func TestTimerRecurringRetainedUntilRemove(t *testing.T) {
-	s := NewSystem()
-	s.Start(&callWaitTestApp{})
-	defer s.Stop()
+	result := make(chan recurringResult, 1)
+	var fires int
 
-	h := &recurringRetainHandler{result: make(chan recurringResult, 1)}
-	if _, errCode := s.CreateActor("recurring_retain", h); ccode.IsFail(errCode) {
-		t.Fatalf("create actor: errCode = %d", errCode)
-	}
+	runTimerTest(t, func(h *timerTestHandler) {
+		var id uint64
+		handle := h.Timer().Add(20*time.Millisecond, func() {
+			fires++
+			if fires < 2 {
+				return
+			}
+			_, retained := h.Actor.timer.timers[id]
+			h.Timer().Remove(id)
+			_, stillExists := h.Actor.timer.timers[id]
+			result <- recurringResult{retained: retained, removed: !stillExists}
+		})
+		id = handle.ID()
+	})
 
 	select {
-	case res := <-h.result:
+	case res := <-result:
 		if !res.retained {
-			t.Fatal("recurring timer entry missing from timerInvokeMap before Remove")
+			t.Fatal("recurring timer entry missing from timers before Remove")
 		}
 		if !res.removed {
-			t.Fatal("recurring timer entry remained in timerInvokeMap after Remove")
+			t.Fatal("recurring timer entry remained in timers after Remove")
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("recurring timer did not fire twice")
 	}
-
-	actor, found := s.GetActor("recurring_retain")
-	if !found {
-		t.Fatal("actor not found")
-	}
-	if _, found := actor.timer.timerInvokeMap[h.id]; found {
-		t.Fatal("recurring timer entry remained in timerInvokeMap")
-	}
 }
 
-type scheduleTestHandler struct {
-	Base
-	fired     chan struct{}
-	nilHandle chan struct{}
-}
+func TestAddScheduleFires(t *testing.T) {
+	fired := make(chan struct{}, 1)
+	nilHandle := make(chan struct{})
 
-func (*scheduleTestHandler) AliasID() string { return "schedule_test" }
-
-func (p *scheduleTestHandler) OnInit() {
-	h := p.Timer().AddSchedule(&ctimeWheel.EverySchedule{Interval: 10 * time.Millisecond}, func() {
-		select {
-		case p.fired <- struct{}{}:
-		default:
+	runTimerTest(t, func(h *timerTestHandler) {
+		handle := h.Timer().AddSchedule(&cschedule.EverySchedule{Interval: 10 * time.Millisecond}, func() {
+			select {
+			case fired <- struct{}{}:
+			default:
+			}
+		})
+		if handle == nil {
+			close(nilHandle)
 		}
 	})
-	if h == nil {
-		close(p.nilHandle)
-	}
-}
-
-// AddSchedule must assign the handle before the wheel driver can invoke the
-// callback, and the scheduled timer must fire through the actor queue.
-func TestAddScheduleFires(t *testing.T) {
-	s := NewSystem()
-	s.Start(&callWaitTestApp{})
-	defer s.Stop()
-
-	h := &scheduleTestHandler{
-		fired:     make(chan struct{}, 1),
-		nilHandle: make(chan struct{}),
-	}
-
-	if _, errCode := s.CreateActor("schedule_test", h); ccode.IsFail(errCode) {
-		t.Fatalf("create actor: errCode = %d", errCode)
-	}
 
 	select {
-	case <-h.fired:
-	case <-h.nilHandle:
+	case <-fired:
+	case <-nilHandle:
 		t.Fatal("AddSchedule returned nil")
 	case <-time.After(2 * time.Second):
 		t.Fatal("scheduled timer did not fire")

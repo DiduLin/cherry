@@ -6,6 +6,40 @@ import (
 	"time"
 )
 
+func BenchmarkAddOnce(b *testing.B) {
+	tw := NewTimeWheel(10 * time.Millisecond)
+	tw.Start()
+	defer tw.Stop()
+
+	b.ResetTimer()
+	for b.Loop() {
+		tw.AddOnce(1, time.Second, func() {})
+	}
+}
+
+func BenchmarkAddInterval(b *testing.B) {
+	tw := NewTimeWheel(10 * time.Millisecond)
+	tw.Start()
+	defer tw.Stop()
+
+	b.ResetTimer()
+	for b.Loop() {
+		tw.AddInterval(1, time.Second, func() {})
+	}
+}
+
+func BenchmarkRemove(b *testing.B) {
+	tw := NewTimeWheel(10 * time.Millisecond)
+	tw.Start()
+	defer tw.Stop()
+
+	b.ResetTimer()
+	for b.Loop() {
+		tw.AddOnce(1, time.Hour, func() {})
+		tw.Remove(1)
+	}
+}
+
 // bucketNum mirrors Go map's B computation (load factor 6.5 = 13/2) and returns the bucket count.
 func bucketNum(hint int) uint64 {
 	if hint <= 8 {
@@ -54,7 +88,7 @@ func TestRecurringTimer_MemStable(t *testing.T) {
 
 	for i := range 1000 {
 		delay := time.Duration(50+i%1000) * time.Millisecond
-		tw.AddTimer(delay, func() {}, false)
+		tw.AddInterval(uint64(i+1), delay, func() {})
 	}
 
 	samples := 6
@@ -86,10 +120,8 @@ func TestRecurringTimer_MemStable(t *testing.T) {
 
 // TestOnceTimer_MemReleased verifies memory is released after a large batch of
 // one-shot timers has fired:
-// ActiveCount drops to zero (no leftover nodeMap entries); after the handles
-// are released, GC should reclaim the empty nodes and HeapAlloc should not grow.
-// Regression: reset used to keep the list pointers, so a completed node still
-// held by a handle kept its whole batch alive via stale next/prev pointers.
+// ActiveCount drops to zero (no leftover nodeMap entries); after GC the empty
+// nodes should be reclaimed and HeapAlloc should not grow.
 func TestOnceTimer_MemReleased(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skip long-run mem probe in -short mode")
@@ -100,10 +132,9 @@ func TestOnceTimer_MemReleased(t *testing.T) {
 	defer tw.Stop()
 
 	const n = 20000
-	handles := make([]*Timer, 0, n)
 	for i := range n {
 		delay := time.Duration(50+i%1000) * time.Millisecond
-		handles = append(handles, tw.AddTimer(delay, func() {}, true))
+		tw.AddOnce(uint64(i+1), delay, func() {})
 	}
 
 	// Wait until every timer has fired (firing resets the node and decrements
@@ -116,15 +147,10 @@ func TestOnceTimer_MemReleased(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 	}
 
-	// Baseline while the handles still hold the empty nodes.
 	runtime.GC()
 	var held runtime.MemStats
 	runtime.ReadMemStats(&held)
 
-	// Release the handles so the empty nodes lose their references, then GC again.
-	for i := range handles {
-		handles[i] = nil
-	}
 	runtime.GC()
 	var released runtime.MemStats
 	runtime.ReadMemStats(&released)
@@ -134,7 +160,7 @@ func TestOnceTimer_MemReleased(t *testing.T) {
 		int64(released.HeapAlloc-held.HeapAlloc)>>10)
 
 	if released.HeapAlloc > held.HeapAlloc+1<<20 {
-		t.Fatalf("HeapAlloc grew after releasing handles: held=%dMB released=%dMB",
+		t.Fatalf("HeapAlloc grew after GC: held=%dMB released=%dMB",
 			held.HeapAlloc>>20, released.HeapAlloc>>20)
 	}
 }

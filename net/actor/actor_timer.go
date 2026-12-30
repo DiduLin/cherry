@@ -3,28 +3,25 @@ package cherryActor
 import (
 	"time"
 
+	cschedule "github.com/cherry-game/cherry/extend/schedule"
 	ctimeWheel "github.com/cherry-game/cherry/extend/time_wheel"
+	cutils "github.com/cherry-game/cherry/extend/utils"
 	clog "github.com/cherry-game/cherry/logger"
 )
 
 type (
-	timerInvoke struct {
-		fn   func()
-		once bool
-	}
-
 	actorTimer struct {
-		queue                                 // queue
-		thisActor      *Actor                 // this actor
-		timerInvokeMap map[uint64]timerInvoke // key:timerID, value:business callback with its one-shot flag.
+		queue
+		thisActor *Actor            // this actor
+		timers    map[uint64]*timer // key:timerID, value:registered timer
 	}
 )
 
-func newTimer(thisActor *Actor) actorTimer {
+func newActorTimer(thisActor *Actor) actorTimer {
 	return actorTimer{
-		queue:          newQueue(),
-		thisActor:      thisActor,
-		timerInvokeMap: make(map[uint64]timerInvoke),
+		queue:     newQueue(),
+		thisActor: thisActor,
+		timers:    make(map[uint64]*timer),
 	}
 }
 
@@ -33,53 +30,57 @@ func (p *actorTimer) onStop() {
 	p.thisActor = nil
 }
 
-func (p *actorTimer) Push(data uint64) {
-	p.queue.Push(data)
+func (p *actorTimer) Push(ev timerEvent) {
+	p.queue.Push(ev)
 }
 
-func (p *actorTimer) Pop() uint64 {
+func (p *actorTimer) Pop() (timerEvent, bool) {
 	v := p.queue.Pop()
 	if v == nil {
-		return 0
+		return timerEvent{}, false
 	}
 
-	timerID, ok := v.(uint64)
+	ev, ok := v.(timerEvent)
 	if !ok {
-		clog.Warnf("Convert to Timer ID fail. v = %+v", v)
-		return 0
+		clog.Warnf("Convert to timer event fail. v = %+v", v)
+		return timerEvent{}, false
 	}
 
-	return timerID
+	return ev, true
 }
 
 func (p *actorTimer) New(delay time.Duration, fn func()) ITimerHandle {
-	return p.newTimerHandle(delay, fn, false)
+	if h := p.newTimerHandle(delay, fn, false); h != nil {
+		return h
+	}
+	return nil
 }
 
 func (p *actorTimer) NewOnce(delay time.Duration, fn func()) ITimerHandle {
-	return p.newTimerHandle(delay, fn, true)
+	if h := p.newTimerHandle(delay, fn, true); h != nil {
+		return h
+	}
+	return nil
 }
 
 func (p *actorTimer) Add(delay time.Duration, fn func()) ITimerHandle {
-	t := p.newTimerHandle(delay, fn, false)
-	if t == nil {
-		return nil
+	if h := p.newTimerHandle(delay, fn, false); h != nil {
+		h.Start()
+		return h
 	}
-	t.Start()
-	return t
+	return nil
 }
 
 func (p *actorTimer) AddOnce(delay time.Duration, fn func()) ITimerHandle {
-	t := p.newTimerHandle(delay, fn, true)
-	if t == nil {
-		return nil
+	if h := p.newTimerHandle(delay, fn, true); h != nil {
+		h.Start()
+		return h
 	}
-	t.Start()
-	return t
+	return nil
 }
 
 func (p *actorTimer) AddFixedHour(hour, minute, second int, fn func()) ITimerHandle {
-	schedule := &ctimeWheel.FixedDateSchedule{
+	schedule := &cschedule.FixedDateSchedule{
 		Hour:   hour,
 		Minute: minute,
 		Second: second,
@@ -92,92 +93,85 @@ func (p *actorTimer) AddFixedMinute(minute, second int, fn func()) ITimerHandle 
 	return p.AddFixedHour(-1, minute, second, fn)
 }
 
-func (p *actorTimer) AddSchedule(s ITimerSchedule, fn func()) ITimerHandle {
+func (p *actorTimer) AddSchedule(s cschedule.Scheduler, fn func()) ITimerHandle {
 	if s == nil || fn == nil {
 		return nil
 	}
 
-	// Assign the handle before starting: the timer wheel may invoke the
-	// callback on its driver goroutine as soon as Start submits it, and the
-	// callback reads timer.
-	var timer *ctimeWheel.Timer
-	timer = p.thisActor.system.timeWheel.NewScheduleTimer(s, func() {
-		p.Push(timer.ID())
-	})
-	timer.Start()
+	t := &timer{
+		id:       ctimeWheel.NextID(),
+		f:        fn,
+		schedule: s,
+		owner:    p,
+	}
+	t.Start()
 
-	if !timer.Scheduled() {
-		clog.Warnf("Add schedule fail. ITimerSchedule = %+v, fn = %+v", s, fn)
+	if !t.scheduled() {
+		clog.Warnf("Add schedule fail. Schedule = %+v, fn = %+v", s, fn)
 		return nil
 	}
 
-	// Scheduled timers re-schedule themselves, so they are always recurring.
-	p.addTimerInvoke(timer.ID(), fn, false)
-
-	return timer
+	return t
 }
 
 func (p *actorTimer) Remove(id uint64) {
-	if _, found := p.timerInvokeMap[id]; found {
-		p.thisActor.system.timeWheel.RemoveTimer(id)
-		delete(p.timerInvokeMap, id)
+	if t, ok := p.timers[id]; ok {
+		t.Stop()
 	}
 }
 
 func (p *actorTimer) RemoveAll() {
-	for id := range p.timerInvokeMap {
-		p.thisActor.system.timeWheel.RemoveTimer(id)
-		delete(p.timerInvokeMap, id)
+	for _, t := range p.timers {
+		t.Stop()
 	}
 }
 
-// newTimerHandle validates the parameters and builds a timer handle bound to
-// the actor without starting it: the wheel callback only pushes the timer id
-// into the actor queue, and the business callback is registered for the actor
-// goroutine to invoke. Add/AddOnce call Start on it; New/NewOnce return it
-// unstarted.
-func (p *actorTimer) newTimerHandle(delay time.Duration, fn func(), once bool) ITimerHandle {
+// newTimerHandle validates the parameters and builds a timer bound to the
+// actor without starting it: Start registers it in the actorTimer map and the
+// time wheel, Stop removes both.
+func (p *actorTimer) newTimerHandle(delay time.Duration, fn func(), once bool) *timer {
 	if delay < ctimeWheel.DefaultTick || fn == nil {
 		clog.Warnf("Parameter error. delay = %+v", delay)
 		return nil
 	}
 
-	var t ITimerHandle
-	t = p.thisActor.system.timeWheel.NewTimer(delay, func() {
-		p.Push(t.ID())
-	}, once)
-
-	p.addTimerInvoke(t.ID(), fn, once)
-
-	return t
+	return &timer{
+		id:    ctimeWheel.NextID(),
+		d:     delay,
+		f:     fn,
+		once:  once,
+		owner: p,
+	}
 }
 
-func (p *actorTimer) addTimerInvoke(timerID uint64, fn func(), once bool) {
-	p.timerInvokeMap[timerID] = timerInvoke{fn: fn, once: once}
-}
-
-// invoke runs the business callback registered for timerID. A one-shot entry
-// is deleted before the callback runs so a panic cannot leave it behind;
-// ITimerHandle.Stop only stops the wheel timer and does not touch this map.
-func (p *actorTimer) invoke(timerID uint64) {
-	entry, found := p.timerInvokeMap[timerID]
-	if !found {
+// invoke processes one timer event on the actor goroutine. Events that are
+// stale (timer removed, stopped or re-armed with a newer gen) are discarded.
+func (p *actorTimer) invoke(ev timerEvent) {
+	t, ok := p.timers[ev.id]
+	if !ok || !t.active || ev.gen != t.gen {
 		return
 	}
 
-	if entry.once {
-		delete(p.timerInvokeMap, timerID)
-	}
+	cutils.Try(func() {
+		t.handleFire(ev)
+	}, func(errString string) {
+		clog.Warnf("[time_wheel] timer policy panic. id=%d, err=%s", ev.id, errString)
+		t.stopInternal()
+	})
 
+	p.invokeTimer(t)
+}
+
+func (p *actorTimer) invokeTimer(t *timer) {
 	defer func() {
 		if rev := recover(); rev != nil {
 			clog.Errorf("Timer invoke panic. [path = %s, timerID = %d, panic = %v]",
 				p.thisActor.Path(),
-				timerID,
+				t.id,
 				rev,
 			)
 		}
 	}()
 
-	entry.fn()
+	t.f()
 }
